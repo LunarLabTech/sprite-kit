@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""sprite-kit: visual-novel expression sets from ONE character picture, with a local ComfyUI (Qwen-Image 2.1).
+
+Every expression is an *edit* of the same base picture, so face, outfit, pose and framing stay identical and the
+sprites swap cleanly in a game or chat UI. Each result is cut out (BiRefNet) to a transparent PNG.
+
+  python3 sprite_kit.py expressions base.png --out Alice/          # 15 expressions + sheet.png (resumable)
+  python3 sprite_kit.py expressions base.png --out Alice/ --only smile,laugh
+  python3 sprite_kit.py sheet Alice/                              # rebuild the overview sheet
+  python3 sprite_kit.py pick cast/                                # browser page to pick one picture per character
+  python3 sprite_kit.py expressions --list                        # show the expression list
+
+Needs only the Python standard library and Pillow. ComfyUI can run on this machine or another one (--comfy URL):
+pictures go in and out through ComfyUI's HTTP API.
+"""
+import argparse, json, mimetypes, random, sys, time, urllib.error, urllib.parse, urllib.request, uuid, http.server, socketserver
+from pathlib import Path
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:
+    sys.exit("Pillow is missing:  pip install pillow")
+
+MODELS = {   # file names as ComfyUI sees them (models/diffusion_models, text_encoders, vae, loras, background_removal)
+    "unet": "qwen_image_2.1_bf16.safetensors",
+    "clip": "qwen3vl_8b_bf16.safetensors",
+    "vae": "qwen_image_2.1_vae_bf16.safetensors",
+    "turbo": "qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors",
+    "cutout": "birefnet.safetensors",
+}
+
+EXPR = [  # id, what the face does (subtle and believable works better than big cartoon faces)
+    ("neutral", "a calm, relaxed neutral expression, mouth closed"),
+    ("talk", "a calm friendly expression while speaking: mouth slightly open mid-word"),
+    ("smile", "a warm gentle closed-mouth smile, relaxed eyes"),
+    ("smile_talk", "a warm smile while speaking: mouth open mid-word, cheerful eyes"),
+    ("laugh", "a genuine light laugh: eyes slightly squinted with joy, open smiling mouth"),
+    ("excited", "an excited bright expression: eyes wide and sparkling, a big open smile, eyebrows raised"),
+    ("thinking", "a thoughtful expression: eyes looking up and to the side, lips pressed slightly, one eyebrow a little raised"),
+    ("curious", "a curious interested expression: head tilted very slightly, eyebrows raised a little, a small smile"),
+    ("surprised", "a lightly surprised expression: eyes wider than normal, eyebrows raised, lips slightly parted"),
+    ("proud", "a proud, impressed expression: a confident warm smile and an approving look"),
+    ("encouraging", "a supportive encouraging expression: a soft kind smile, gentle eyes, a reassuring look"),
+    ("concerned", "a caring, concerned expression: eyebrows drawn slightly together and raised at the inner ends, a small soft frown"),
+    ("concerned_talk", "a caring concerned expression while speaking: brows slightly drawn together, mouth open mid-word"),
+    ("confused", "a puzzled expression: one eyebrow raised, the other lowered, mouth slightly pulled to one side"),
+    ("sorry", "an apologetic expression: an awkward small smile, eyebrows tilted up in the middle, eyes glancing slightly down"),
+]
+
+EDIT = ("Edit <image1>: keep the exact same person, the same face, face shape and identity, eye colour, hair, clothing, body, "
+        "pose, camera framing, size and position in the frame, lighting and the background completely unchanged. Change ONLY "
+        "the facial expression to {what}. Subtle and natural, not exaggerated, same rendering style. Exactly one person, no text.")
+
+
+def _explain(body):
+    """turn ComfyUI's error JSON into one readable line, e.g. 'UNETLoader: unet_name: Value not in list: ...'"""
+    try: d = json.loads(body)
+    except ValueError: return body[:300].decode(errors="replace")
+    msgs = [f"{n.get('class_type', '?')}: " + "; ".join(f"{x.get('message', '')}: {x.get('details', '')}".strip(": ")
+                                                         for x in n.get("errors", []))
+            for n in (d.get("node_errors") or {}).values()]
+    return " | ".join(msgs) or d.get("error", {}).get("message", "") or str(d)[:300]
+
+
+class Comfy:
+    def __init__(self, url): self.url = url.rstrip("/")
+
+    def _req(self, path, data=None, headers=None, timeout=60):
+        r = urllib.request.Request(self.url + path, data=data, headers=headers or {})
+        try:
+            return urllib.request.urlopen(r, timeout=timeout).read()
+        except urllib.error.HTTPError as e:   # ComfyUI explains a refused job (e.g. a missing model) in the body
+            raise RuntimeError(f"ComfyUI refused the job: {_explain(e.read())}") from None
+
+    def check(self):
+        try: self._req("/system_stats", timeout=5)
+        except Exception: sys.exit(f"ComfyUI is not answering at {self.url}. Start it first (or pass --comfy URL).")
+
+    def upload(self, path):
+        """Send a picture to ComfyUI's input folder; returns the name to use in LoadImage."""
+        b = uuid.uuid4().hex; name = f"spritekit_{uuid.uuid4().hex[:8]}{Path(path).suffix}"
+        body = (f"--{b}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{name}\"\r\n"
+                f"Content-Type: {mimetypes.guess_type(name)[0] or 'image/png'}\r\n\r\n").encode() + Path(path).read_bytes() + \
+               f"\r\n--{b}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n--{b}--\r\n".encode()
+        return json.loads(self._req("/upload/image", body, {"Content-Type": f"multipart/form-data; boundary={b}"}))["name"]
+
+    def run(self, graph, out, timeout=1800):
+        pid = json.loads(self._req("/prompt", json.dumps({"prompt": graph, "client_id": str(uuid.uuid4())}).encode(),
+                                   {"Content-Type": "application/json"}))["prompt_id"]
+        t = time.time()
+        while time.time() - t < timeout:
+            h = json.loads(self._req(f"/history/{pid}", timeout=30))
+            if pid in h:
+                st = h[pid].get("status", {})
+                if st.get("status_str") == "error":
+                    raise RuntimeError("ComfyUI error: " + json.dumps(st.get("messages", []))[-1200:])
+                for node in h[pid]["outputs"].values():
+                    for im in node.get("images", []):
+                        q = urllib.parse.urlencode({"filename": im["filename"], "subfolder": im.get("subfolder", ""), "type": im.get("type", "output")})
+                        Path(out).parent.mkdir(parents=True, exist_ok=True)
+                        Path(out).write_bytes(self._req(f"/view?{q}", timeout=120))
+                        return out
+            time.sleep(2)
+        raise TimeoutError("ComfyUI took too long")
+
+
+def edit_graph(img, prompt, w, h, seed, steps, turbo):
+    g = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": MODELS["unet"], "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": MODELS["clip"], "type": "qwen_image", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": MODELS["vae"]}},
+        "5": {"class_type": "TextEncodeQwenImage21", "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": prompt, "negative_prompt": "",
+                                                                 "resolution": 1024, "images.image_1": ["10", 0]}},
+        "6": {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+        "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": "spritekit"}},
+        "10": {"class_type": "LoadImage", "inputs": {"image": img}},
+    }
+    model = ["1", 0]
+    if turbo:
+        g["19"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": model, "lora_name": MODELS["turbo"], "strength_model": 1.0}}
+        model = ["19", 0]
+    g["4"] = {"class_type": "QwenImage21Cache", "inputs": {"model": model, "device": "auto", "dtype": "default"}}
+    g["7"] = {"class_type": "KSampler", "inputs": {"model": ["4", 0], "positive": ["5", 0], "negative": ["5", 1], "latent_image": ["6", 0],
+              "seed": seed, "steps": steps, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0}}
+    return g
+
+
+def cutout_graph(img):
+    return {"1": {"class_type": "LoadImage", "inputs": {"image": img}},
+            "2": {"class_type": "LoadBackgroundRemovalModel", "inputs": {"bg_removal_name": MODELS["cutout"]}},
+            "3": {"class_type": "RemoveBackground", "inputs": {"image": ["1", 0], "bg_removal_model": ["2", 0], "resolution": 1024}},
+            "4": {"class_type": "InvertMask", "inputs": {"mask": ["3", 0]}},
+            "5": {"class_type": "JoinImageWithAlpha", "inputs": {"image": ["1", 0], "alpha": ["4", 0]}},
+            "6": {"class_type": "SaveImage", "inputs": {"images": ["5", 0], "filename_prefix": "spritekit_cut"}}}
+
+
+def snap(v):  # Qwen-Image wants sizes in steps of 16
+    return max(256, int(round(v / 16)) * 16)
+
+
+def cmd_expressions(a):
+    if a.list:
+        for e, what in EXPR: print(f"{e:15} {what}")
+        return
+    if not a.base or not a.out: sys.exit("give a base picture and --out DIR")
+    C = Comfy(a.comfy); C.check()
+    out = Path(a.out); (out / "raw").mkdir(parents=True, exist_ok=True)
+    base = out / "base.png"
+    if not base.exists(): Image.open(a.base).convert("RGB").save(base)
+    w, h = Image.open(base).size
+    W, H = snap(w), snap(h)
+    only = set(a.only.split(",")) if a.only else None
+    ref = None
+    for eid, what in EXPR:
+        if only and eid not in only: continue
+        final, raw = out / f"{eid}.png", out / "raw" / f"{eid}.png"
+        if final.exists() and not a.force: continue
+        t = time.time()
+        try:
+            if not raw.exists() or a.force:
+                ref = ref or C.upload(base)
+                seed = a.seed if a.seed is not None else random.Random(eid + str(w * h)).randint(0, 10**9)
+                C.run(edit_graph(ref, EDIT.format(what=what), W, H, seed, 8 if a.turbo else a.steps, a.turbo), raw)
+            if a.no_cutout: Image.open(raw).save(final)
+            else: C.run(cutout_graph(C.upload(raw)), final)
+            print(f"{eid:15} {time.time() - t:5.0f}s  {final}", flush=True)
+        except Exception as e:   # one bad picture shouldn't stop the set; run again to retry
+            print(f"{eid:15} FAILED  {e}", flush=True)
+            if "refused the job" in str(e): sys.exit("Stopped: every expression would fail the same way. Fix the cause above and run again.")
+    make_sheet(out)
+
+
+def make_sheet(d, title=None):
+    d = Path(d)
+    ims = [(e, d / f"{e}.png") for e, _ in EXPR if (d / f"{e}.png").exists()]
+    if not ims: return print("no expression pictures in", d)
+    tw, th, cols = 256, 384, 5
+    rows = (len(ims) + cols - 1) // cols
+    S = Image.new("RGB", (cols * tw, rows * (th + 28) + 50), (24, 22, 30)); dr = ImageDraw.Draw(S)
+    try: f, F = ImageFont.truetype("DejaVuSans.ttf", 18), ImageFont.truetype("DejaVuSans-Bold.ttf", 28)
+    except OSError: f = F = ImageFont.load_default()
+    dr.text((12, 10), f"{title or d.resolve().name} · expressions", fill=(230, 225, 240), font=F)
+    for i, (e, p) in enumerate(ims):
+        x, y = (i % cols) * tw, 50 + (i // cols) * (th + 28)
+        bg = Image.new("RGBA", (tw, th), (58, 64, 92, 255) if i % 2 else (92, 70, 80, 255))  # coloured backdrop shows the cut-out
+        im = Image.open(p).convert("RGBA"); im.thumbnail((tw, th))
+        bg.alpha_composite(im, ((tw - im.width) // 2, th - im.height)); S.paste(bg.convert("RGB"), (x, y))
+        dr.text((x + 8, y + th + 4), e, fill=(220, 215, 230), font=f)
+    S.save(d / "sheet.png"); print("sheet:", d / "sheet.png")
+
+
+PICK_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>sprite-kit picker</title><style>
+body{margin:0;font:15px system-ui;background:#16141c;color:#e8e4f0}header{display:flex;gap:8px;flex-wrap:wrap;padding:10px;background:#211e2a;position:sticky;top:0}
+header button{background:#2d2938;color:inherit;border:1px solid #444;border-radius:8px;padding:6px 12px;cursor:pointer}header button.on{border-color:#c9a2ff}
+header button.done::after{content:" ✓";color:#8f8}main{display:flex;gap:14px;padding:14px;overflow-x:auto}
+figure{margin:0;flex:0 0 auto;cursor:pointer;border:3px solid transparent;border-radius:10px;padding:4px}figure.pick{border-color:#c9a2ff}
+img{height:78vh;border-radius:6px;display:block}figcaption{text-align:center;padding:4px}</style></head><body><header id=h></header><main id=m></main><script>
+let C=[],P={},cur=0;
+async function load(){C=await (await fetch('api/cast')).json();P=await (await fetch('api/picks')).json();draw()}
+function draw(){h.innerHTML='';C.forEach((c,i)=>{let b=document.createElement('button');b.textContent=c.name;b.className=(i==cur?'on ':'')+(P[c.name]?'done':'');b.onclick=()=>{cur=i;draw()};h.append(b)});
+m.innerHTML='';let c=C[cur];if(!c)return;c.images.forEach(src=>{let f=document.createElement('figure');if((P[c.name]||{}).image==src)f.className='pick';
+f.innerHTML=`<img src="${src}" loading=lazy><figcaption>${src.split('/').pop()}</figcaption>`;f.onclick=async()=>{let d={};d[c.name]={image:src};
+P=await (await fetch('api/picks',{method:'POST',body:JSON.stringify(d)})).json();if(cur<C.length-1)cur++;draw()};m.append(f)})}
+load()</script></body></html>"""
+
+
+def cmd_pick(a):
+    root = Path(a.folder).resolve()
+    exts = {".png", ".jpg", ".jpeg", ".webp"}
+
+    def cast():
+        return [{"name": d.name, "images": [f"{d.name}/{p.name}" for p in sorted(d.iterdir()) if p.suffix.lower() in exts and p.stem != "sheet"]}
+                for d in sorted(root.iterdir()) if d.is_dir() and not d.name.startswith(".")]
+
+    class H(http.server.SimpleHTTPRequestHandler):
+        def __init__(s, *x, **k): super().__init__(*x, directory=str(root), **k)
+        def log_message(s, *x): pass
+        def _json(s, obj):
+            b = json.dumps(obj).encode(); s.send_response(200); s.send_header("Content-Type", "application/json")
+            s.send_header("Cache-Control", "no-store"); s.end_headers(); s.wfile.write(b)
+        def do_GET(s):
+            p = root / "picks.json"
+            if s.path == "/api/cast": return s._json(cast())
+            if s.path == "/api/picks": return s._json(json.loads(p.read_text()) if p.exists() else {})
+            if s.path in ("/", "/index.html"):
+                b = PICK_HTML.encode(); s.send_response(200); s.send_header("Content-Type", "text/html"); s.end_headers(); return s.wfile.write(b)
+            return super().do_GET()
+        def do_POST(s):
+            if s.path != "/api/picks": return s.send_error(404)
+            p = root / "picks.json"; cur = json.loads(p.read_text()) if p.exists() else {}
+            for n, v in json.loads(s.rfile.read(int(s.headers["Content-Length"]))).items(): cur.setdefault(n, {}).update(v)  # merge, never replace
+            p.write_text(json.dumps(cur, indent=1)); s._json(cur)
+
+    socketserver.ThreadingTCPServer.allow_reuse_address = True
+    print(f"picker: http://127.0.0.1:{a.port}   (one sub-folder per character; picks are saved to {root / 'picks.json'})")
+    socketserver.ThreadingTCPServer(("127.0.0.1", a.port), H).serve_forever()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    e = sub.add_parser("expressions", help="make the expression set for one character")
+    e.add_argument("base", nargs="?"); e.add_argument("--out"); e.add_argument("--only", help="comma-separated ids")
+    e.add_argument("--comfy", default="http://127.0.0.1:8188"); e.add_argument("--seed", type=int)
+    e.add_argument("--steps", type=int, default=25); e.add_argument("--turbo", action="store_true", help="8-step turbo LoRA (about 3x faster)")
+    e.add_argument("--no-cutout", action="store_true", help="keep the background"); e.add_argument("--force", action="store_true", help="redo existing pictures")
+    e.add_argument("--list", action="store_true")
+    s = sub.add_parser("sheet", help="rebuild sheet.png for a folder"); s.add_argument("folder")
+    k = sub.add_parser("pick", help="browser picker: one sub-folder per character"); k.add_argument("folder"); k.add_argument("--port", type=int, default=8199)
+    a = p.parse_args()
+    {"expressions": cmd_expressions, "sheet": lambda a: make_sheet(a.folder), "pick": cmd_pick}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
