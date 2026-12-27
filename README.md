@@ -118,4 +118,6 @@ The script is MIT (see [LICENSE](LICENSE)). The models keep their own licences:
   **non-commercial**. Check it before you use sprites in anything you sell.
 - BiRefNet: MIT.
 
-The demo character Mira is made up and was made with this tool.
+The demo character Mira is made up and was made with this tool. The demo pictures in `demo/` were made
+with Qwen-Image 2.1, so they are **not** covered by the MIT licence: treat them as samples under the
+Qwen Research licence (research and evaluation only), not as art to reuse.
