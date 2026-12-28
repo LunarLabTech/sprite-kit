@@ -2,7 +2,8 @@
 
 Turn **one picture of a character** into a full visual-novel expression set: 15 expressions as transparent PNGs,
 plus an overview sheet. It runs on your own GPU through [ComfyUI](https://github.com/comfyanonymous/ComfyUI) (a
-popular app for making images with AI) and the Qwen-Image 2.1 image model.
+popular app for making images with AI). By default it uses only **Apache-2.0** models (Qwen-Image-Edit-2511 for the
+edits, Z-Image-Turbo if you want it to draw the starting picture too), so the sprites can be used commercially.
 
 ![15 expressions of the demo character Mira](demo/Mira/sheet.png)
 
@@ -16,10 +17,10 @@ the background out.
 | Tested on | Ubuntu 26.04 with ComfyUI 0.49 on an AMD Ryzen AI MAX+ 395 (Radeon 8060S, 128 GB unified memory), ROCm 7.2 |
 | Script tested on | Python 3.9, 3.10, 3.11, 3.12, 3.13 and 3.14 (clean containers) |
 | Should work on | any OS where ComfyUI runs, including NVIDIA GPUs. **Not tested** there. |
-| GPU memory | about 40 GB of VRAM or unified memory while it runs |
-| Disk space | about 34 GB for the models, plus about 30 MB per character |
+| GPU memory | about 32 GB of VRAM or unified memory while it runs |
+| Disk space | about 31 GB for the edit models (+21 GB more for the optional `base` command), plus about 30 MB per character |
 | Internet | only to download the models once |
-| Speed here | about 90 s per expression with `--turbo` (15 expressions in 23 min) |
+| Speed here | about 60 s per expression with `--turbo` (15 expressions in about 15 min); a base picture in about 20 s |
 
 The script itself is small: it needs only Python and Pillow. ComfyUI does the heavy work, on this machine or on
 another one on your network.
@@ -30,18 +31,26 @@ another one on your network.
    exist", update it (`git pull` in its folder). On AMD Strix Halo, also copy the one-file crash fix from
    [strix-halo-fixes](https://github.com/LunarLabTech/strix-halo-fixes) (fix 1) into `ComfyUI/custom_nodes/`, or
    ComfyUI crashes on picture edits.
-2. **The models**, put into ComfyUI's `models/` folders (about 34 GB in total):
+2. **The models**, put into ComfyUI's `models/` folders. For the expressions (about 31 GB):
    ```bash
    cd /path/to/ComfyUI/models
-   Q=https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main
-   wget -P diffusion_models   $Q/diffusion_models/qwen_image_2.1_bf16.safetensors
-   wget -P text_encoders      $Q/text_encoders/qwen3vl_8b_bf16.safetensors
-   wget -P vae                $Q/vae/qwen_image_2.1_vae_bf16.safetensors
-   wget -P loras              $Q/loras/qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors
-   wget -P background_removal https://huggingface.co/Comfy-Org/BiRefNet/resolve/main/background_removal/birefnet.safetensors
+   H=https://huggingface.co
+   wget -P diffusion_models   $H/Comfy-Org/Qwen-Image-Edit_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_edit_2511_fp8mixed.safetensors
+   wget -P text_encoders      $H/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors
+   wget -P vae                $H/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/vae/qwen_image_vae.safetensors
+   wget -P loras              $H/lightx2v/Qwen-Image-Edit-2511-Lightning/resolve/main/Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors
+   wget -P background_removal $H/Comfy-Org/BiRefNet/resolve/main/background_removal/birefnet.safetensors
+   ```
+   Only if you want the `base` command to draw a starting picture for you (about 21 GB more):
+   ```bash
+   wget -P diffusion_models   $H/Comfy-Org/z_image_turbo/resolve/main/split_files/diffusion_models/z_image_turbo_bf16.safetensors
+   wget -P text_encoders      $H/Comfy-Org/z_image_turbo/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors
+   wget -P vae                $H/Comfy-Org/z_image_turbo/resolve/main/split_files/vae/ae.safetensors
    ```
    No `wget`? Use `curl -L --create-dirs -o <folder>/<file> <url>`, or `sudo apt install wget`.
-   The turbo file is only needed for `--turbo`. Other file names? Edit `MODELS` at the top of `sprite_kit.py`.
+   The Lightning file is only needed for `--turbo`. Other file names? Edit `MODEL_SETS` and `BASE_MODELS` at the top
+   of `sprite_kit.py`. The older Qwen-Image 2.1 setup (non-commercial licence) still works with `--model qwen21`;
+   its files are listed in `MODEL_SETS`.
 3. **Python 3.9 or newer with Pillow:**
    ```bash
    git clone https://github.com/LunarLabTech/sprite-kit && cd sprite-kit
@@ -58,6 +67,13 @@ cd /path/to/ComfyUI && .venv/bin/python main.py      # or however you normally s
 Check it answers: `curl -s http://127.0.0.1:8188/system_stats` prints some JSON. Then, in another terminal in the
 `sprite-kit` folder:
 
+**0. (Optional) Let it draw the starting picture.** Describe the character and the clothes; the script adds the
+framing (half-body, facing the camera, plain background) that works best for expressions:
+```bash
+python3 sprite_kit.py base "a young woman with short red hair and a green cardigan, soft anime illustration" --out alice.png
+```
+It prints the seed it used. Don't like it? Run it again with `--force` for a new one, or `--seed N` to get one back.
+
 **1. Make the expressions for one character.** `alice.png` is your picture (any path works). It should show one
 person, ideally from mid-thigh up:
 ```bash
@@ -69,6 +85,7 @@ It prints one line per expression and writes `cast/Alice/neutral.png`, `smile.pn
   (`--only` picks them, `--force` overwrites them). `--no-cutout` keeps the background.
 - `--comfy http://other-pc:8188` uses ComfyUI on another machine. Pictures travel over ComfyUI's HTTP API.
 - `python3 sprite_kit.py expressions --list` shows the 15 expressions and what each asks for.
+- Without `--turbo` it takes 40 steps per expression (better detail, about 10 times slower).
 
 **2. Rebuild the overview sheet** after you delete or replace a sprite:
 ```bash
@@ -95,6 +112,7 @@ and `picks.json` in the picker's folder. ComfyUI keeps its usual copies of input
 | `Pillow is missing` | Pillow isn't installed for this Python | `python3 -m pip install pillow` |
 | `give a base picture and --out DIR` | an argument is missing | see step 1 above |
 | `ComfyUI refused the job: UNETLoader: Value not in list: unet_name: '…' not in [...]` | a model file is missing, or is in the wrong folder | check the folders in "What you need first", then restart ComfyUI so it sees new files |
+| `ComfyUI refused the job: … does not exist` (a node name) | ComfyUI is too old for Qwen-Image-Edit-2511 | update ComfyUI (`git pull` in its folder) |
 | ComfyUI crashes or exits on AMD | the Conv3d crash | [strix-halo-fixes](https://github.com/LunarLabTech/strix-halo-fixes) fix 1 |
 | `Address already in use` from the picker | something else uses port 8199 | `--port 8200` |
 | An expression looks the same as the base | the edit was too weak for a small face | use a closer base picture, then `--only <name> --force` |
@@ -113,11 +131,16 @@ and `picks.json` in the picker's folder. ComfyUI keeps its usual copies of input
 - Subtle expressions work best; big cartoon faces are not what the prompts ask for.
 
 ## Licence
-The script is MIT (see [LICENSE](LICENSE)). The models keep their own licences:
-- Qwen-Image 2.1 and its text encoder: [Qwen Research licence](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE),
-  **non-commercial**. Check it before you use sprites in anything you sell.
-- BiRefNet: MIT.
-
-The demo character Mira is made up and was made with this tool. The demo pictures in `demo/` were made
-with Qwen-Image 2.1, so they are **not** covered by the MIT licence: treat them as samples under the
-Qwen Research licence (research and evaluation only), not as art to reuse.
+- **The script:** MIT (see [LICENSE](LICENSE)).
+- **The demo pictures in `demo/`:** released under Apache-2.0, and made only with Apache-2.0 models. The demo
+  character Mira is made up: her base picture was drawn by this tool's `base` command (Z-Image-Turbo, `--seed 55`),
+  and her expressions were made with the default `expressions … --turbo` (Qwen-Image-Edit-2511).
+- **The models keep their own licences.** The default ones are all Apache-2.0:
+  [Qwen-Image-Edit-2511](https://huggingface.co/Qwen/Qwen-Image-Edit-2511),
+  [Qwen2.5-VL-7B](https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct) (its text encoder),
+  [Qwen-Image-Edit-2511-Lightning](https://huggingface.co/lightx2v/Qwen-Image-Edit-2511-Lightning),
+  [Z-Image-Turbo](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) with its Qwen3-4B text encoder, and the Flux
+  autoencoder (`ae.safetensors`) it uses. BiRefNet (the cutout) is MIT.
+- **`--model qwen21`** uses Qwen-Image 2.1 under the
+  [Qwen Research licence](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE), which is **non-commercial**:
+  check it before you use those sprites in anything you sell.

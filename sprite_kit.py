@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""sprite-kit: visual-novel expression sets from ONE character picture, with a local ComfyUI (Qwen-Image 2.1).
+"""sprite-kit: visual-novel expression sets from ONE character picture, with a local ComfyUI.
+Default models are Apache-2.0: Qwen-Image-Edit-2511 for the edits, Z-Image-Turbo for making a base picture.
 
 Every expression is an *edit* of the same base picture, so face, outfit, pose and framing stay identical and the
 sprites swap cleanly in a game or chat UI. Each result is cut out (BiRefNet) to a transparent PNG.
 
+  python3 sprite_kit.py base "a young woman with short red hair, green cardigan" --out alice.png   # make a base picture
   python3 sprite_kit.py expressions base.png --out Alice/          # 15 expressions + sheet.png (resumable)
   python3 sprite_kit.py expressions base.png --out Alice/ --only smile,laugh
   python3 sprite_kit.py sheet Alice/                              # rebuild the overview sheet
@@ -21,13 +23,21 @@ try:
 except ImportError:
     sys.exit("Pillow is missing:  pip install pillow")
 
-MODELS = {   # file names as ComfyUI sees them (models/diffusion_models, text_encoders, vae, loras, background_removal)
-    "unet": "qwen_image_2.1_bf16.safetensors",
-    "clip": "qwen3vl_8b_bf16.safetensors",
-    "vae": "qwen_image_2.1_vae_bf16.safetensors",
-    "turbo": "qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors",
-    "cutout": "birefnet.safetensors",
+# File names as ComfyUI sees them (models/diffusion_models, text_encoders, vae, loras, background_removal).
+# steps/cfg: normal run; turbo_steps: with the speed LoRA (--turbo), which always runs at cfg 1.
+MODEL_SETS = {
+    "edit2511": {   # Qwen-Image-Edit-2511 (Apache-2.0) + Lightning 4-step LoRA (Apache-2.0). The default.
+        "unet": "qwen_image_edit_2511_fp8mixed.safetensors", "clip": "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+        "vae": "qwen_image_vae.safetensors", "turbo": "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors",
+        "steps": 40, "cfg": 4.0, "turbo_steps": 4},
+    "qwen21": {     # Qwen-Image 2.1 (Qwen Research licence: NON-commercial). The original model of this tool.
+        "unet": "qwen_image_2.1_bf16.safetensors", "clip": "qwen3vl_8b_bf16.safetensors",
+        "vae": "qwen_image_2.1_vae_bf16.safetensors", "turbo": "qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors",
+        "steps": 25, "cfg": 1.0, "turbo_steps": 8},
 }
+BASE_MODELS = {   # Z-Image-Turbo (Apache-2.0), for the `base` command
+    "unet": "z_image_turbo_bf16.safetensors", "clip": "qwen_3_4b.safetensors", "vae": "ae.safetensors"}
+CUTOUT = "birefnet.safetensors"   # BiRefNet (MIT)
 
 EXPR = [  # id, what the face does (subtle and believable works better than big cartoon faces)
     ("neutral", "a calm, relaxed neutral expression, mouth closed"),
@@ -104,31 +114,67 @@ class Comfy:
         raise TimeoutError("ComfyUI took too long")
 
 
-def edit_graph(img, prompt, w, h, seed, steps, turbo):
+def edit_graph(img, prompt, w, h, seed, model, turbo, steps=None):
+    M = MODEL_SETS[model]
+    steps = steps or (M["turbo_steps"] if turbo else M["steps"])
     g = {
-        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": MODELS["unet"], "weight_dtype": "default"}},
-        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": MODELS["clip"], "type": "qwen_image", "device": "default"}},
-        "3": {"class_type": "VAELoader", "inputs": {"vae_name": MODELS["vae"]}},
-        "5": {"class_type": "TextEncodeQwenImage21", "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": prompt, "negative_prompt": "",
-                                                                 "resolution": 1024, "images.image_1": ["10", 0]}},
-        "6": {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": M["unet"], "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": M["clip"], "type": "qwen_image", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": M["vae"]}},
         "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
         "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": "spritekit"}},
         "10": {"class_type": "LoadImage", "inputs": {"image": img}},
     }
-    model = ["1", 0]
+    model_out = ["1", 0]
     if turbo:
-        g["19"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": model, "lora_name": MODELS["turbo"], "strength_model": 1.0}}
-        model = ["19", 0]
-    g["4"] = {"class_type": "QwenImage21Cache", "inputs": {"model": model, "device": "auto", "dtype": "default"}}
-    g["7"] = {"class_type": "KSampler", "inputs": {"model": ["4", 0], "positive": ["5", 0], "negative": ["5", 1], "latent_image": ["6", 0],
-              "seed": seed, "steps": steps, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0}}
+        g["19"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": model_out, "lora_name": M["turbo"], "strength_model": 1.0}}
+        model_out = ["19", 0]
+    if model == "qwen21":
+        g["5"] = {"class_type": "TextEncodeQwenImage21", "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": prompt, "negative_prompt": "",
+                                                                      "resolution": 1024, "images.image_1": ["10", 0]}}
+        g["6"] = {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}}
+        g["4"] = {"class_type": "QwenImage21Cache", "inputs": {"model": model_out, "device": "auto", "dtype": "default"}}
+        pos, neg, latent, cfg = ["5", 0], ["5", 1], ["6", 0], M["cfg"]
+    else:   # Qwen-Image-Edit-2511, wired like ComfyUI's own 2511 template
+        g["11"] = {"class_type": "ImageScale", "inputs": {"image": ["10", 0], "upscale_method": "lanczos", "width": w, "height": h, "crop": "center"}}
+        g["12"] = {"class_type": "TextEncodeQwenImageEditPlus", "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": prompt, "image1": ["11", 0]}}
+        g["13"] = {"class_type": "TextEncodeQwenImageEditPlus", "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": "", "image1": ["11", 0]}}
+        g["14"] = {"class_type": "FluxKontextMultiReferenceLatentMethod", "inputs": {"conditioning": ["12", 0], "reference_latents_method": "index_timestep_zero"}}
+        g["15"] = {"class_type": "FluxKontextMultiReferenceLatentMethod", "inputs": {"conditioning": ["13", 0], "reference_latents_method": "index_timestep_zero"}}
+        g["16"] = {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": model_out, "shift": 3.1}}
+        g["4"] = {"class_type": "CFGNorm", "inputs": {"model": ["16", 0], "strength": 1.0}}
+        g["6"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["11", 0], "vae": ["3", 0]}}
+        pos, neg, latent, cfg = ["14", 0], ["15", 0], ["6", 0], 1.0 if turbo else M["cfg"]
+    g["7"] = {"class_type": "KSampler", "inputs": {"model": ["4", 0], "positive": pos, "negative": neg, "latent_image": latent,
+              "seed": seed, "steps": steps, "cfg": cfg, "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0}}
     return g
+
+
+def base_graph(prompt, w, h, seed):
+    """Z-Image-Turbo text-to-image, settings from ComfyUI's own Z-Image-Turbo workflow (8 steps, cfg 1)."""
+    B = BASE_MODELS
+    return {"1": {"class_type": "UNETLoader", "inputs": {"unet_name": B["unet"], "weight_dtype": "default"}},
+            "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": B["clip"], "type": "lumina2", "device": "default"}},
+            "3": {"class_type": "VAELoader", "inputs": {"vae_name": B["vae"]}},
+            "4": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["1", 0], "shift": 3.0}},
+            "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
+            "6": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": "low quality, bad anatomy, extra fingers, extra limbs, text, watermark"}},
+            "7": {"class_type": "EmptySD3LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+            "8": {"class_type": "KSampler", "inputs": {"model": ["4", 0], "positive": ["5", 0], "negative": ["6", 0], "latent_image": ["7", 0],
+                  "seed": seed, "steps": 8, "cfg": 1.0, "sampler_name": "res_multistep", "scheduler": "simple", "denoise": 1.0}},
+            "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
+            "10": {"class_type": "SaveImage", "inputs": {"images": ["9", 0], "filename_prefix": "spritekit_base"}}}
+
+
+BASE = ("{what}. Half-body portrait: one person only, framed from the head down to the hips, the face large and clear in the "
+        "upper third of the picture, facing the camera, shoulders straight, arms relaxed, "
+        "calm neutral expression, mouth closed, looking at the viewer. Plain light grey studio background, soft even lighting. "
+        "Clean, detailed character art for a visual novel. No text.")
 
 
 def cutout_graph(img):
     return {"1": {"class_type": "LoadImage", "inputs": {"image": img}},
-            "2": {"class_type": "LoadBackgroundRemovalModel", "inputs": {"bg_removal_name": MODELS["cutout"]}},
+            "2": {"class_type": "LoadBackgroundRemovalModel", "inputs": {"bg_removal_name": CUTOUT}},
             "3": {"class_type": "RemoveBackground", "inputs": {"image": ["1", 0], "bg_removal_model": ["2", 0], "resolution": 1024}},
             "4": {"class_type": "InvertMask", "inputs": {"mask": ["3", 0]}},
             "5": {"class_type": "JoinImageWithAlpha", "inputs": {"image": ["1", 0], "alpha": ["4", 0]}},
@@ -161,7 +207,7 @@ def cmd_expressions(a):
             if not raw.exists() or a.force:
                 ref = ref or C.upload(base)
                 seed = a.seed if a.seed is not None else random.Random(eid + str(w * h)).randint(0, 10**9)
-                C.run(edit_graph(ref, EDIT.format(what=what), W, H, seed, 8 if a.turbo else a.steps, a.turbo), raw)
+                C.run(edit_graph(ref, EDIT.format(what=what), W, H, seed, a.model, a.turbo, a.steps), raw)
             if a.no_cutout: Image.open(raw).save(final)
             else: C.run(cutout_graph(C.upload(raw)), final)
             print(f"{eid:15} {time.time() - t:5.0f}s  {final}", flush=True)
@@ -169,6 +215,17 @@ def cmd_expressions(a):
             print(f"{eid:15} FAILED  {e}", flush=True)
             if "refused the job" in str(e): sys.exit("Stopped: every expression would fail the same way. Fix the cause above and run again.")
     make_sheet(out)
+
+
+def cmd_base(a):
+    if not a.description or not a.out: sys.exit('give a description and --out FILE.png, e.g.  base "a young woman with short red hair" --out alice.png')
+    out = Path(a.out)
+    if out.suffix.lower() != ".png": sys.exit("--out must be a .png file")
+    if out.exists() and not a.force: sys.exit(f"{out} exists: pass --force to replace it")
+    C = Comfy(a.comfy); C.check(); out.parent.mkdir(parents=True, exist_ok=True)
+    seed = a.seed if a.seed is not None else random.randint(0, 10**9)
+    t = time.time(); C.run(base_graph(BASE.format(what=a.description.strip().rstrip(".")), snap(a.width), snap(a.height), seed), out)
+    print(f"base  {time.time() - t:5.0f}s  {out}  (seed {seed}; same seed + same words = same picture)", flush=True)
 
 
 def make_sheet(d, title=None):
@@ -243,13 +300,20 @@ def main():
     e = sub.add_parser("expressions", help="make the expression set for one character")
     e.add_argument("base", nargs="?"); e.add_argument("--out"); e.add_argument("--only", help="comma-separated ids")
     e.add_argument("--comfy", default="http://127.0.0.1:8188"); e.add_argument("--seed", type=int)
-    e.add_argument("--steps", type=int, default=25); e.add_argument("--turbo", action="store_true", help="8-step turbo LoRA (about 3x faster)")
+    e.add_argument("--model", choices=sorted(MODEL_SETS), default="edit2511",
+                   help="edit2511 = Qwen-Image-Edit-2511, Apache-2.0 (default); qwen21 = Qwen-Image 2.1, non-commercial licence")
+    e.add_argument("--steps", type=int, help="sampling steps (default 40 for edit2511, 25 for qwen21; turbo: 4 / 8)")
+    e.add_argument("--turbo", action="store_true", help="speed LoRA: 4 steps on edit2511, 8 on qwen21 (several times faster)")
     e.add_argument("--no-cutout", action="store_true", help="keep the background"); e.add_argument("--force", action="store_true", help="redo existing pictures")
     e.add_argument("--list", action="store_true")
+    b = sub.add_parser("base", help="make a base picture from a description (Z-Image-Turbo)")
+    b.add_argument("description", nargs="?"); b.add_argument("--out"); b.add_argument("--seed", type=int)
+    b.add_argument("--width", type=int, default=832); b.add_argument("--height", type=int, default=1216)
+    b.add_argument("--comfy", default="http://127.0.0.1:8188"); b.add_argument("--force", action="store_true", help="replace an existing file")
     s = sub.add_parser("sheet", help="rebuild sheet.png for a folder"); s.add_argument("folder")
     k = sub.add_parser("pick", help="browser picker: one sub-folder per character"); k.add_argument("folder"); k.add_argument("--port", type=int, default=8199)
     a = p.parse_args()
-    {"expressions": cmd_expressions, "sheet": lambda a: make_sheet(a.folder), "pick": cmd_pick}[a.cmd](a)
+    {"expressions": cmd_expressions, "base": cmd_base, "sheet": lambda a: make_sheet(a.folder), "pick": cmd_pick}[a.cmd](a)
 
 
 if __name__ == "__main__":
