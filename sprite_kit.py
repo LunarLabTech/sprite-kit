@@ -11,8 +11,9 @@ sprites swap cleanly in a game or chat UI. Each result is cut out (BiRefNet) to 
   python3 sprite_kit.py sheet Alice/                              # rebuild the overview sheet
   python3 sprite_kit.py pick cast/                                # browser page to pick one picture per character
   python3 sprite_kit.py expressions --list                        # show the expression list
+  python3 sprite_kit.py expressions base.png --out Alice/ --takes 4 --upscale   # best of 4 takes per expression, 4x detail
 
-Needs only the Python standard library and Pillow. ComfyUI can run on this machine or another one (--comfy URL):
+Needs only the Python standard library and Pillow. Optional: opencv-python-headless for --takes (face check, below). ComfyUI can run on this machine or another one (--comfy URL):
 pictures go in and out through ComfyUI's HTTP API.
 """
 import argparse, json, mimetypes, random, sys, time, urllib.error, urllib.parse, urllib.request, uuid, http.server, socketserver
@@ -181,6 +182,49 @@ def cutout_graph(img):
             "6": {"class_type": "SaveImage", "inputs": {"images": ["5", 0], "filename_prefix": "spritekit_cut"}}}
 
 
+# ---------------- face check for --takes (optional: pip install opencv-python-headless) ----------------
+# OpenCV Zoo models, downloaded once to ~/.cache/sprite-kit: YuNet face detector (MIT) + SFace face recognizer (Apache-2.0).
+FACE_MODELS = {"face_detection_yunet_2023mar.onnx": "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+               "face_recognition_sface_2021dec.onnx": "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx"}
+UPSCALER = "RealESRGAN_x4plus_anime_6B.pth"   # ComfyUI models/upscale_models (BSD-3-Clause); --upscaler for another one
+
+
+class FaceCheck:
+    """How much a picture's face looks like the base picture's face (cosine, about 0.6-1.0 for the same character)."""
+    def __init__(self):
+        try: import cv2, numpy  # noqa: F401
+        except ImportError: sys.exit("--takes needs OpenCV to compare faces:  pip install opencv-python-headless   (or use --takes 1)")
+        import cv2
+        d = Path.home() / ".cache" / "sprite-kit"; d.mkdir(parents=True, exist_ok=True)
+        for name, url in FACE_MODELS.items():
+            if not (d / name).exists():
+                print(f"downloading {name} (OpenCV Zoo) ...", flush=True); tmp = d / (name + ".part")
+                tmp.write_bytes(urllib.request.urlopen(url, timeout=120).read()); tmp.rename(d / name)
+        self.cv2, self.dir = cv2, d
+        self.rec = cv2.FaceRecognizerSF.create(str(d / "face_recognition_sface_2021dec.onnx"), "")
+
+    def vec(self, path):
+        import numpy as np
+        cv2 = self.cv2; im = Image.open(path).convert("RGBA"); bg = Image.new("RGBA", im.size, (128, 128, 132, 255)); bg.alpha_composite(im)
+        img = cv2.cvtColor(np.asarray(bg.convert("RGB")), cv2.COLOR_RGB2BGR); h, w = img.shape[:2]; s = 640 / max(h, w)
+        small = cv2.resize(img, (max(1, int(w * s)), max(1, int(h * s))))
+        det = cv2.FaceDetectorYN.create(str(self.dir / "face_detection_yunet_2023mar.onnx"), "", (small.shape[1], small.shape[0]), 0.6)
+        _, f = det.detect(small)
+        if f is None: return None
+        f = max(f, key=lambda r: r[2] * r[3]).copy(); f[:14] /= s
+        v = self.rec.feature(self.rec.alignCrop(img, f))[0]; return v / np.linalg.norm(v)
+
+    def like(self, a, b):
+        return None if a is None or b is None else float(a @ b)
+
+
+def upscale_graph(img, model):
+    return {"1": {"class_type": "LoadImage", "inputs": {"image": img}},
+            "2": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": model}},
+            "3": {"class_type": "ImageUpscaleWithModel", "inputs": {"upscale_model": ["2", 0], "image": ["1", 0]}},
+            "4": {"class_type": "SaveImage", "inputs": {"images": ["3", 0], "filename_prefix": "spritekit_up"}}}
+
+
 def snap(v):  # Qwen-Image wants sizes in steps of 16
     return max(256, int(round(v / 16)) * 16)
 
@@ -198,19 +242,45 @@ def cmd_expressions(a):
     W, H = snap(w), snap(h)
     only = set(a.only.split(",")) if a.only else None
     ref = None
+    use = {k: int(v) for k, v in (x.split("=") for x in a.use.split(","))} if a.use else {}
+    if use and a.takes < 2: sys.exit("--use picks one of several takes: give --takes too (the same number as before)")
+    if use and not only: only = set(use)   # --use alone touches only the expressions it names
+    fc = FaceCheck() if a.takes > 1 else None
+    bv = fc.vec(base) if fc else None
+    if fc and bv is None: print("note: no face found in the base picture, so takes can't be compared; the first take is used", flush=True)
+    scores_f = out / "scores.json"; scores = json.loads(scores_f.read_text()) if scores_f.exists() else {}
     for eid, what in EXPR:
         if only and eid not in only: continue
         final, raw = out / f"{eid}.png", out / "raw" / f"{eid}.png"
-        if final.exists() and not a.force: continue
+        pin = use.get(eid)                   # --use smile=2: that take, chosen by eye (no new pictures are made)
+        if final.exists() and not a.force and pin is None: continue
         t = time.time()
         try:
-            if not raw.exists() or a.force:
+            if not raw.exists() or a.force or pin is not None:
                 ref = ref or C.upload(base)
                 seed = a.seed if a.seed is not None else random.Random(eid + str(w * h)).randint(0, 10**9)
-                C.run(edit_graph(ref, EDIT.format(what=what), W, H, seed, a.model, a.turbo, a.steps), raw)
+                takes = []
+                for k in range(a.takes):   # several tries; the face check drops the ones that stopped looking like the character
+                    tk = raw if a.takes == 1 else out / "raw" / f"{eid}_take{k}.png"
+                    if not tk.exists() or (a.force and pin is None): C.run(edit_graph(ref, EDIT.format(what=what), W, H, seed + k, a.model, a.turbo, a.steps), tk)
+                    takes.append((fc.like(bv, fc.vec(tk)) if fc and bv is not None else None, k, tk))
+                if a.takes > 1:
+                    # The likeness score only says "still the same character". It can't rank expressions: in tests the
+                    # closest face was a wink instead of a smile, and the furthest one a glance instead of "sorry".
+                    # So: the first take that passes; pick another one by eye with --use.
+                    ok = [x for x in takes if x[0] is not None and x[0] >= a.min_likeness]
+                    if pin is not None:
+                        if not 0 <= pin < len(takes): sys.exit(f"--use {eid}={pin}: there are takes 0 to {len(takes) - 1}")
+                        best = takes[pin]
+                    else: best = ok[0] if ok else max(takes, key=lambda x: -1 if x[0] is None else x[0])
+                    Image.open(best[2]).save(raw)
+                    scores[eid] = {"picked": best[1], "by": "hand" if pin is not None else "first take that looks like the character" if ok else "closest face (no take passed)", "likeness": {str(k): None if v is None else round(v, 3) for v, k, _ in takes}}
+                    scores_f.write_text(json.dumps(scores, indent=1))
+                if a.upscale: C.run(upscale_graph(C.upload(raw), a.upscaler), raw)   # 4x detail before the cut-out
             if a.no_cutout: Image.open(raw).save(final)
             else: C.run(cutout_graph(C.upload(raw)), final)
-            print(f"{eid:15} {time.time() - t:5.0f}s  {final}", flush=True)
+            sc = scores.get(eid, {}); note = f"  take {sc['picked']} of {a.takes}, likeness {sc['likeness'][str(sc['picked'])]}" if sc and a.takes > 1 else ""
+            print(f"{eid:15} {time.time() - t:5.0f}s  {final}{note}", flush=True)
         except Exception as e:   # one bad picture shouldn't stop the set; run again to retry
             print(f"{eid:15} FAILED  {e}", flush=True)
             if "refused the job" in str(e): sys.exit("Stopped: every expression would fail the same way. Fix the cause above and run again.")
@@ -306,6 +376,11 @@ def main():
     e.add_argument("--turbo", action="store_true", help="speed LoRA: 4 steps on edit2511, 8 on qwen21 (several times faster)")
     e.add_argument("--no-cutout", action="store_true", help="keep the background"); e.add_argument("--force", action="store_true", help="redo existing pictures")
     e.add_argument("--list", action="store_true")
+    e.add_argument("--takes", type=int, default=1, help="tries per expression; keeps the one whose face is closest to the base (needs opencv-python-headless)")
+    e.add_argument("--min-likeness", type=float, default=0.65, help="with --takes: a try counts as the same character from this face likeness up (0-1); the first such try is kept")
+    e.add_argument("--use", help="with --takes: keep these takes instead, chosen by eye in raw/, e.g. smile=2,sorry=1 (makes no new pictures)")
+    e.add_argument("--upscale", action="store_true", help="4x more detail with Real-ESRGAN before the cut-out (model in ComfyUI models/upscale_models)")
+    e.add_argument("--upscaler", default=UPSCALER, help=f"upscale model file name (default {UPSCALER})")
     b = sub.add_parser("base", help="make a base picture from a description (Z-Image-Turbo)")
     b.add_argument("description", nargs="?"); b.add_argument("--out"); b.add_argument("--seed", type=int)
     b.add_argument("--width", type=int, default=832); b.add_argument("--height", type=int, default=1216)

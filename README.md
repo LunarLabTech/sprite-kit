@@ -86,6 +86,16 @@ It prints one line per expression and writes `cast/Alice/neutral.png`, `smile.pn
 - `--comfy http://other-pc:8188` uses ComfyUI on another machine. Pictures travel over ComfyUI's HTTP API.
 - `python3 sprite_kit.py expressions --list` shows the 15 expressions and what each asks for.
 - Without `--turbo` it takes 40 steps per expression (better detail, about 10 times slower).
+- **Best of several tries:** `--takes 4` makes 4 versions of each expression and and keeps the first one that
+  still looks like your character. A face check scores every try against the base picture; tries below
+  `--min-likeness` (default 0.65) have drifted to another face and are skipped. The score can't tell which expression is
+  best (in tests the closest face was a wink instead of a smile), so look at the tries in `cast/Alice/raw/` and keep
+  others by name: `--takes 4 --use smile=2,sorry=1` (makes no new pictures, only redoes the upscale and cut-out). It needs OpenCV (`python3 -m pip install opencv-python-headless`); the first run downloads two
+  small face models from OpenCV Zoo (YuNet, MIT; SFace, Apache-2.0) to `~/.cache/sprite-kit`. The likeness of every try
+  is saved in `cast/Alice/scores.json`, and all tries stay in `cast/Alice/raw/`, so you can pick another one by hand.
+  It takes that many times longer.
+- **More detail:** `--upscale` makes each picture 4 times larger with Real-ESRGAN before the cut-out. Put
+  `RealESRGAN_x4plus_anime_6B.pth` in ComfyUI's `models/upscale_models` (or name another file with `--upscaler`).
 
 **2. Rebuild the overview sheet** after you delete or replace a sprite:
 ```bash
@@ -141,6 +151,8 @@ and `picks.json` in the picker's folder. ComfyUI keeps its usual copies of input
   [Qwen-Image-Edit-2511-Lightning](https://huggingface.co/lightx2v/Qwen-Image-Edit-2511-Lightning),
   [Z-Image-Turbo](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) with its Qwen3-4B text encoder, and the Flux
   autoencoder (`ae.safetensors`) it uses. BiRefNet (the cutout) is MIT.
+- **Optional, for `--takes` and `--upscale`:** the [OpenCV Zoo](https://github.com/opencv/opencv_zoo) face models
+  YuNet (MIT) and SFace (Apache-2.0), and Real-ESRGAN `RealESRGAN_x4plus_anime_6B` (BSD-3-Clause).
 - **`--model qwen21`** uses Qwen-Image 2.1 under the
   [Qwen Research licence](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE), which is **non-commercial**:
   check it before you use those sprites in anything you sell.
